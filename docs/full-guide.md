@@ -36,6 +36,7 @@ daily_stock_analysis/
 - [高级功能](#高级功能)
 - [回测功能](#回测功能)
 - [本地 WebUI 管理界面](#本地-webui-管理界面)
+- [外部答案同步](#外部答案同步)
 
 ---
 
@@ -395,6 +396,7 @@ daily_stock_analysis/
 | `SEARXNG_PUBLIC_INSTANCES_ENABLED` | 是否在 `SEARXNG_BASE_URLS` 为空时自动从 `searx.space` 获取公共实例（默认 `false`）。公共实例普遍限流或未开启 JSON 输出，开启后每次分析可能多耗 30~60 秒且新闻面为空 | 可选 |
 | `SEARXNG_TIMEOUT_SECONDS` | 自建 SearXNG 单次搜索超时（秒，默认 `10`，最小 `1`）；实例较慢（如聚合引擎较多的 NAS 部署）时可调大，公共实例超时不受影响。GitHub Actions 需显式映射该变量 | 可选 |
 | `NEWS_STRATEGY_PROFILE` | 新闻策略窗口档位：`ultra_short`(1天)/`short`(3天)/`medium`(7天)/`long`(30天)；实际窗口取与 `NEWS_MAX_AGE_DAYS` 的最小值 | 默认 `short` |
+| `STRATEGY_PROFILE` | 分析策略画像：`bottom_reversal`(底部放量反转，默认主策略，需持续下跌+量能异动+价格企稳三条件、小仓严格止损)/`trend`(趋势/右侧，传统硬趋势口径)/`value`(价值/左侧，需止损+证伪+基本面可核验)/`balanced`(趋势+价值均衡)；仅在未显式选择技能时生效，与 `decision_profile` 风险画像正交；非法值回落 `bottom_reversal` | 默认 `bottom_reversal` |
 | `NEWS_MAX_AGE_DAYS` | 新闻最大时效（天），搜索时限制结果在近期内 | 默认 `3` |
 | `BIAS_THRESHOLD` | 乖离率阈值（%），超过提示不追高；强势趋势股自动放宽到 1.5 倍 | 默认 `5.0` |
 
@@ -2168,3 +2170,76 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - `start_stock_analysis` 会消耗模型调用额度并保存本地分析报告；部分行情与检索工具可能更新本地缓存。
 
 Agent 和只读 MCP 工具 `analyze_pattern` 仅在收盘价高于此前 20 个交易日的最高价，且当日成交量严格大于此前 5 个交易日均量的 1.5 倍时，才返回“放量突破20日高点”。这 6 天的成交量须完整、有限且非负，前 5 日均量须大于零。成交量缺失、无效或标记为无法核实时，仍会识别其他形态。同一次 Agent 分析若在叠加实时行情时发现成交量无法核实，该股票重新读取日线后仍不确认放量。独立的只读 MCP 调用仅检查本次读取的日线及其标记。
+
+---
+
+## 外部答案同步
+
+外部答案同步是一个默认关闭的可选能力：启用后，每只成功分析的个股结果会按固定列契约镜像写入外部 MySQL 表 `pxv_stock_ai_daily_ans`。它覆盖 CLI、API/Web、定时任务与机器人入口（这些入口共用同一条分析链路），每次成功分析恰好写入一次；失败结果与 `--dry-run` 不会写入。
+
+### 配置项
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `EXTERNAL_ANS_MYSQL_ENABLED` | `false` | 必须为 `true` 且 `EXTERNAL_ANS_MYSQL_URL` 非空才会连接外部库；未启用时不创建引擎、不做任何外部 I/O |
+| `EXTERNAL_ANS_MYSQL_URL` | 空 | SQLAlchemy 连接 URL，形如 `mysql+pymysql://user:password@host:3306/database?charset=utf8mb4`；包含凭据，属于敏感配置，建议只放在 `.env` |
+| `EXTERNAL_ANS_MYSQL_USER_ID` | `1485963084839317505` | 写入 `user_id`、`create_user`、`update_user`；正整数，Web 设置页以字符串保存以避免浏览器精度丢失 |
+| `EXTERNAL_ANS_MYSQL_TIMEOUT_SECONDS` | `5` | 连接超时（秒），范围 1-120；越界收敛到边界，非法值回退默认并告警 |
+
+仅开启开关但未配置 URL 时，系统记录一条 warning 并跳过外部写入，分析流程不失败。
+
+### 表字段契约
+
+目标表 `pxv_stock_ai_daily_ans` 视为外部契约，程序只执行白名单列的 DML（DELETE + INSERT），绝不执行任何 DDL（不建表、不改表、不建索引）。表结构需预先由外部维护。
+
+| 列 | 写入值 |
+|---|---|
+| `id` | 不写，由 MySQL `AUTO_INCREMENT` 生成 |
+| `user_id` | `EXTERNAL_ANS_MYSQL_USER_ID` |
+| `stock_code` | 分析结果代码（如 `300677`） |
+| `add_date` | 本机自然日 `YYYYMMDD` |
+| `report_content` | 信封 JSON（见下） |
+| `create_user` / `update_user` | `EXTERNAL_ANS_MYSQL_USER_ID` |
+| `create_time` / `update_time` | 当前时间（精确到秒） |
+| `status` | `0` |
+| `is_deleted` | `0` |
+
+### report_content 信封 JSON
+
+```json
+{
+  "query_id": "<本次分析的 query id>",
+  "report_type": "simple|full|brief",
+  "generated_at": "2026-12-25T15:30:00+08:00",
+  "analysis": { "...": "AnalysisResult.to_dict() 的结果" }
+}
+```
+
+- 序列化使用 `json.dumps(..., ensure_ascii=False)`，保留中文等非 ASCII 字符。
+- `analysis` 不包含 `raw_response` 与 `data_sources`。
+- `generated_at` 带时区偏移，与数据库时间戳解耦。
+
+### 同日覆盖语义
+
+同一天同一股票重跑时，系统在**同一事务**内先 `DELETE` 所有匹配 `(user_id, stock_code, add_date)` 的行，再 `INSERT` 一行新记录：
+
+- 正常写入后该元组只保留一行当前答案；
+- 每次重跑都会产生新的自增 `id`，下游请以 `(user_id, stock_code, add_date)` 为业务键，不要依赖同日重跑时 `id` 稳定；
+- 表上没有 `(user_id, stock_code, add_date)` 唯一键，极端并发交错时理论上可能短暂出现多行，后写者生效。
+
+### 失败隔离与日志
+
+- 外部同步属于 best-effort：连接失败、超时、SQL 错误或驱动缺失都不会使分析失败，也不会影响本地 `analysis_history`、`reports/*.md` 与通知推送。
+- 失败只记录英文 warning，且凭据脱敏：日志最多出现协议与 `host:port`，不会出现完整 URL、用户名或密码。
+- 每次写入只尝试一次，不做阻塞式重试；连接超时由 `EXTERNAL_ANS_MYSQL_TIMEOUT_SECONDS` 限制。
+- 引擎按进程懒加载并复用（`pool_pre_ping=True`、`pool_recycle=3600`），由 `atexit` 释放；未启用或 `--dry-run` 时不创建引擎。
+
+### 依赖与部署
+
+- 仓库 `requirements.txt` 已包含 `pymysql` 与 `cryptography`（MySQL 8 `caching_sha2_password` 认证需要）。
+- 本机/本地 `.env` 直接配置即可；Docker 与 GitHub Actions 需显式把 `EXTERNAL_ANS_MYSQL_*` 映射进运行环境（默认 workflow 不会自动注入新增可选变量）。
+- Web 设置页「系统配置」中可看到这四个字段；`EXTERNAL_ANS_MYSQL_URL` 以密码控件展示并标记为敏感值。
+
+### 回滚
+
+将 `EXTERNAL_ANS_MYSQL_ENABLED` 设为 `false`（或清空 `EXTERNAL_ANS_MYSQL_URL`）即可停止外部写入，无需数据迁移；已写入外部表的历史行保持不动。

@@ -90,6 +90,7 @@ class SkillPromptState:
     skill_instructions: str
     default_skill_policy: str
     technical_skill_policy: str
+    strategy_profile: str = "trend"
 
 
 def _coerce_config_int(raw_value: object, default: int, *, field_name: str | None = None) -> int:
@@ -200,6 +201,52 @@ def _resolve_selected_skill_ids(
             default_skills,
         )
     return list(default_skills), False
+
+
+_STRATEGY_PROFILE_SKILLS: dict = {
+    "bottom_reversal": ("bottom_volume",),
+    "value": ("growth_quality", "bottom_volume"),
+    "balanced": ("bull_trend", "growth_quality"),
+}
+
+_DEFAULT_STRATEGY_PROFILE = "bottom_reversal"
+_VALID_STRATEGY_PROFILES = {"bottom_reversal", "trend", "value", "balanced"}
+
+
+def _resolve_strategy_profile(config) -> str:
+    """Resolve and validate the strategy style profile from config."""
+    raw = str(
+        getattr(config, "strategy_profile", _DEFAULT_STRATEGY_PROFILE)
+        or _DEFAULT_STRATEGY_PROFILE
+    ).strip().lower()
+    if raw not in _VALID_STRATEGY_PROFILES:
+        logger.warning(
+            "[AgentFactory] Invalid strategy_profile=%r, falling back to %r",
+            raw,
+            _DEFAULT_STRATEGY_PROFILE,
+        )
+        return _DEFAULT_STRATEGY_PROFILE
+    return raw
+
+
+def _strategy_profile_skill_bundle(
+    strategy_profile: str,
+    available_skill_ids: set,
+) -> Optional[dict]:
+    """Return the skill bundle for a non-trend profile, or None for trend."""
+    desired = _STRATEGY_PROFILE_SKILLS.get(strategy_profile)
+    if not desired:
+        return None
+    present = [skill_id for skill_id in desired if skill_id in available_skill_ids]
+    if not present:
+        logger.warning(
+            "[AgentFactory] strategy_profile=%s bundle has no available skills (%s); "
+            "falling back to default trend behavior",
+            strategy_profile,
+            list(desired),
+        )
+        return None
+    return {"skills": present, "strategy_profile": strategy_profile}
 
 
 def _should_use_legacy_default_prompt(
@@ -564,9 +611,12 @@ def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) 
         config = get_config()
 
     from src.agent.skills.defaults import (
+        get_balanced_trading_skill_policy,
+        get_bottom_reversal_trading_skill_policy,
         get_default_active_skill_ids,
         get_default_technical_skill_policy,
         get_default_trading_skill_policy,
+        get_value_trading_skill_policy,
     )
 
     skill_manager = get_skill_manager(config)
@@ -590,14 +640,51 @@ def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) 
         available_skill_ids=available_skill_ids,
     )
 
-    use_legacy_default_prompt = _should_use_legacy_default_prompt(
-        skills_to_activate=skills_to_activate,
-        explicit_skill_selection=explicit_skill_selection,
-        skill_catalog=skill_catalog,
-    )
+    strategy_profile = _resolve_strategy_profile(config)
+
+    # A strategy profile only drives the *default* (implicit) run. An explicit
+    # skill selection (request/config) always wins so callers can override.
+    profile_bundle = None
+    if not explicit_skill_selection:
+        profile_bundle = _strategy_profile_skill_bundle(
+            strategy_profile, available_skill_ids
+        )
+    if profile_bundle:
+        skills_to_activate = profile_bundle["skills"]
+        explicit_skill_selection = True  # profile owns the philosophy; drop trend baseline
+        use_legacy_default_prompt = False
+    else:
+        use_legacy_default_prompt = _should_use_legacy_default_prompt(
+            skills_to_activate=skills_to_activate,
+            explicit_skill_selection=explicit_skill_selection,
+            skill_catalog=skill_catalog,
+        )
 
     skill_manager.activate(skills_to_activate)
-    logger.info("[AgentFactory] Activated skills: %s", skills_to_activate)
+    logger.info(
+        "[AgentFactory] Activated skills: %s (strategy_profile=%s)",
+        skills_to_activate,
+        strategy_profile,
+    )
+
+    if profile_bundle and strategy_profile == "bottom_reversal":
+        default_policy = get_bottom_reversal_trading_skill_policy()
+        technical_policy = ""
+    elif profile_bundle and strategy_profile == "value":
+        default_policy = get_value_trading_skill_policy()
+        technical_policy = ""
+    elif profile_bundle and strategy_profile == "balanced":
+        default_policy = get_balanced_trading_skill_policy()
+        technical_policy = get_default_technical_skill_policy(
+            explicit_skill_selection=True,
+        )
+    else:
+        default_policy = get_default_trading_skill_policy(
+            explicit_skill_selection=not use_legacy_default_prompt,
+        )
+        technical_policy = get_default_technical_skill_policy(
+            explicit_skill_selection=not use_legacy_default_prompt,
+        )
     report_language = normalize_report_language(getattr(config, "report_language", "zh"))
 
     return SkillPromptState(
@@ -606,12 +693,9 @@ def resolve_skill_prompt_state(config=None, skills: Optional[List[str]] = None) 
         explicit_skill_selection=explicit_skill_selection,
         use_legacy_default_prompt=use_legacy_default_prompt,
         skill_instructions=render_skill_instructions(skill_manager, report_language),
-        default_skill_policy=get_default_trading_skill_policy(
-            explicit_skill_selection=not use_legacy_default_prompt,
-        ),
-        technical_skill_policy=get_default_technical_skill_policy(
-            explicit_skill_selection=not use_legacy_default_prompt,
-        ),
+        default_skill_policy=default_policy,
+        technical_skill_policy=technical_policy,
+        strategy_profile=strategy_profile,
     )
 
 

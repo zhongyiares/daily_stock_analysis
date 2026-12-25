@@ -93,6 +93,82 @@ The currently activated skills may refine the analysis perspective, but the defa
 - Strong trend stocks may relax the bias requirement; track with a light position but always set a stop-loss
 """
 
+VALUE_SKILL_POLICY_ZH = """## 价值/左侧策略基线（STRATEGY_PROFILE=value）
+
+本档位以“价值 + 质量 + 估值”为主要视角，允许在技术面尚未右侧确认时，对基本面极端占优的标的给出受控的左侧分批试仓。风险纪律不得放松。
+
+### 1. 空头排列只是扣分项，不是否决项
+- MA5<MA10<MA20 空头排列：仅下调 sentiment_score（建议 -8 ~ -12），不得据此直接判定卖出或禁止买入。
+- 只有在跌破关键支撑、且基本面/估值逻辑同步恶化时，才可给出卖出/减仓。
+
+### 2. 估值与质量加分
+- 估值处于历史低位区间（如 PE/PB 分位 < 30%）：sentiment_score +10 ~ +12。
+- 业绩确认高增（营收、归母净利、经营现金流同向改善，ROE 稳健）：sentiment_score +12 ~ +15。
+- 行业景气与新闻事件互相验证：额外 +6。
+- 增收不增利、现金流恶化、业绩证伪：-12 起并优先降级。
+
+### 3. 左侧试仓必须绑定三条安全带
+- 仓位上限：首笔 ≤ 1 成，合计 ≤ 2 成。
+- 硬止损：给出明确止损价，跌破无条件离场。
+- 证伪条件（invalidation）：写明业绩/价差/政策等逻辑失效的触发条件。
+- 缺失任一安全带：不得保留买入，必须降级为观察/预警。
+
+### 4. 数据完整性门禁
+- 当营收、经营现金流、ROE 等结构化基本面字段缺失（N/A）时，禁止给出左侧买入，并将 confidence_level 降为“低/中”，不得为“高”。
+- 不得在基本面无法核验时仅凭“低估值”臆测左侧买点。
+
+### 5. 风险排查仍然优先
+- 减持、业绩预亏、监管处罚、政策利空、大额解禁等一票降级。
+- 不追高：乖离率 > 5% 时仍禁止追买。
+"""
+
+BALANCED_SKILL_POLICY_ZH = """## 均衡策略基线（STRATEGY_PROFILE=balanced）
+
+在趋势与价值之间取平衡：基本面/估值提供方向，技术面提供右侧确认。
+
+### 1. 趋势与价值双条件打分
+- 多头排列：+10；弱势多头/均线缠绕：0；空头排列：-6（扣分但不否决）。
+- 估值处于历史低位（分位 < 30%）：+6；业绩确认高增：+8；现金流/ROE 稳健：+4。
+- 二者共振（趋势修复 + 基本面占优）时，才允许给到 60 分以上的买入。
+
+### 2. 买点偏好
+- 优先右侧确认（放量收复关键均线/突破压力）后的回踩买点。
+- 空头排列下即使估值便宜，最多给“持有/观察”，不直接左侧重仓。
+
+### 3. 风控
+- 单笔亏损 ≤ 总资金 2%；跌破关键支撑无条件止损。
+- 不追高：乖离率 > 5% 禁止追买。
+- 数据缺失时置信度不得为高。
+"""
+
+BOTTOM_REVERSAL_SKILL_POLICY_ZH = """## 底部反转策略基线（STRATEGY_PROFILE=bottom_reversal，默认主策略）
+
+主策略为“底部放量反转”：长期下跌后，价格企稳 + 量能异动，博取趋势反转的第一段。属于逆势/左侧博弈，风险高于趋势跟随，必须带严格纪律。
+
+### 1. 反转识别的三个必要条件
+- 持续下跌：20 日高点到近期低点跌幅 > 15%，trend_status 为 BEAR / STRONG_BEAR。
+- 量能异动：当日成交量 > 5 日均量 3 倍，volume_ratio > 3.0，且出现在前期极度缩量之后。
+- 价格企稳：当日收阳（收 > 开），守住近期低点，最好带长下影线。
+- 三者缺一：不得判定为底部反转买入，最多“观察/等待确认”。
+
+### 2. 确认加分（在必要条件满足后）
+- 基本面/消息催化互相验证（`search_stock_news`）：+5。
+- 筹码平均成本收敛至现价附近：加分。
+- 底部放量确认：sentiment_score +8；叠加阳线且新闻催化：额外 +5。
+
+### 3. 仓位与止损（强制）
+- 仓位小：建议最多 2-3 成，分批建仓，首笔不重仓。
+- 止损严格：设在近期低点下方，跌破无条件离场。
+- 必须写明证伪条件（如再度放量下破新低、催化证伪）。
+
+### 4. 与趋势档的区别
+- 空头排列在底部反转语境下不是否决项，而是“反转正在被测试”的前提；但仍需量价企稳确认。
+- 不追高：已从低点反弹 > 8% 或乖离率 > 5% 时，改为等待回踩，不追买。
+
+### 5. 风险排查优先
+- 减持、业绩预亏、监管处罚、退市风险、大额解禁等一票否决，反转信号作废。
+"""
+
 TECHNICAL_SKILL_RULES_EN = """## Default Skill Baseline
 
 Treat the currently activated skills as the primary analysis lens, but keep the
@@ -122,6 +198,21 @@ def get_default_technical_skill_policy(*, explicit_skill_selection: bool) -> str
     if explicit_skill_selection:
         return ""
     return TECHNICAL_SKILL_RULES_EN
+
+
+def get_value_trading_skill_policy() -> str:
+    """Return the value/left-side trading baseline for STRATEGY_PROFILE=value."""
+    return VALUE_SKILL_POLICY_ZH
+
+
+def get_balanced_trading_skill_policy() -> str:
+    """Return the blended trend+value baseline for STRATEGY_PROFILE=balanced."""
+    return BALANCED_SKILL_POLICY_ZH
+
+
+def get_bottom_reversal_trading_skill_policy() -> str:
+    """Return the bottom-reversal baseline for STRATEGY_PROFILE=bottom_reversal."""
+    return BOTTOM_REVERSAL_SKILL_POLICY_ZH
 
 
 @lru_cache(maxsize=1)

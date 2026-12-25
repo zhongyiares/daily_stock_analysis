@@ -1472,10 +1472,123 @@ def validate_sniper_price_sanity(
     return warnings
 
 
+# ---------- strategy profile (STRATEGY_PROFILE) ----------
+
+_STRATEGY_PROFILE_DEFAULT = "trend"
+_STRATEGY_PROFILES_RELAXING_STRUCTURAL_HOLD = frozenset({"value", "bottom_reversal"})
+_VALUE_STRATEGY_PROFILE = "value"
+_VALUE_ENTRY_STYLE_LABELS = {
+    "zh": "左侧分批试仓",
+    "en": "Left-side staged entry",
+    "ko": "좌측 분할 진입",
+}
+_VALUE_BELT_LABELS = {
+    "stop_loss": {"zh": "止损价", "en": "stop-loss", "ko": "손절가"},
+    "invalidation": {"zh": "证伪条件", "en": "invalidation condition", "ko": "무효화 조건"},
+    "structured_fundamentals": {
+        "zh": "结构化基本面",
+        "en": "structured fundamentals",
+        "ko": "구조화 펀더멘털",
+    },
+}
+_PROFILE_RELAXED_BUY_REASON = {
+    "zh": (
+        "当前策略档位允许左侧/反转买入：价格处于区间中部、无突破且资金流未确认流入，"
+        "不单独否决买入，但止损、仓位上限与证伪条件仍须执行。"
+    ),
+    "en": (
+        "The active strategy profile allows left-side/reversal buys: a mid-range price without "
+        "breakout or confirmed inflow does not veto the buy, but stop-loss, position cap and "
+        "invalidation discipline still apply."
+    ),
+    "ko": (
+        "현재 전략 프로필은 좌측/반전 매수를 허용합니다. 박스권 중앙에서 돌파와 자금 유입 확인이 "
+        "없어도 매수를 취소하지 않으며, 손절·포지션 상한·무효화 조건은 계속 적용합니다."
+    ),
+}
+
+
+def _normalize_strategy_profile(value: Any) -> str:
+    """Normalize STRATEGY_PROFILE; empty or unknown values behave like ``trend``."""
+    return str(value or "").strip().lower() or _STRATEGY_PROFILE_DEFAULT
+
+
+def _fundamentals_structurally_available(fundamental_context: Optional[Dict[str, Any]]) -> bool:
+    """Return True when at least one structured fundamental field is numeric.
+
+    Valuation-driven left-side entries must not be fabricated from ``N/A``
+    fundamentals, so an all-placeholder block counts as missing data.
+    """
+    if not isinstance(fundamental_context, dict):
+        return False
+    block = fundamental_context.get("fundamental")
+    if not isinstance(block, dict):
+        return False
+    data = block.get("data") if isinstance(block.get("data"), dict) else block
+    if not isinstance(data, dict):
+        return False
+    for key in ("revenue", "net_profit", "cash_flow", "roe"):
+        if _coerce_numeric_value(data.get(key)) is not None:
+            return True
+    return False
+
+
+def _should_relax_structural_buy_for_profile(
+    profile: str,
+    *,
+    mid_range: bool,
+    breakout: bool,
+    flow_bias: str,
+) -> bool:
+    """Return True when a profile keeps a buy that only fails the mid-range neutral-flow rule."""
+    return (
+        profile in _STRATEGY_PROFILES_RELAXING_STRUCTURAL_HOLD
+        and mid_range
+        and not breakout
+        and flow_bias in {"neutral", "outflow"}
+    )
+
+
+def _relax_structural_buy_for_profile(
+    result: "AnalysisResult",
+    language: str,
+    *,
+    profile: str,
+    current_price: float,
+    support: Optional[float],
+    resistance: Optional[float],
+    flow_bias: str,
+) -> None:
+    """Record why a strategy profile keeps a buy instead of downgrading it to structural hold."""
+    reason = _PROFILE_RELAXED_BUY_REASON.get(language, _PROFILE_RELAXED_BUY_REASON["en"])
+    dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
+    result.dashboard = dashboard
+    stability = dashboard.get("decision_stability")
+    if not isinstance(stability, dict):
+        stability = {}
+        dashboard["decision_stability"] = stability
+    stability.update(
+        {
+            "applied": False,
+            "reason": reason,
+            "current_price": current_price,
+            "support": support,
+            "resistance": resistance,
+            "capital_flow_bias": flow_bias,
+            "strategy_profile": profile,
+            "profile_relaxed": True,
+        }
+    )
+    result.guardrail_reason = reason
+    logger.info("[strategy_profile] Kept buy under %s profile despite mid-range flow", profile)
+
+
 def stabilize_decision_with_structure(
     result: "AnalysisResult",
     trend_result: Any = None,
     fundamental_context: Optional[Dict[str, Any]] = None,
+    *,
+    strategy_profile: Optional[str] = None,
 ) -> None:
     """
     Calibrate aggressive buy/sell advice with price levels and capital flow.
@@ -1490,6 +1603,7 @@ def stabilize_decision_with_structure(
 
     try:
         language = normalize_report_language(getattr(result, "report_language", "zh"))
+        profile = _normalize_strategy_profile(strategy_profile)
         dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
         data_perspective = dashboard.get("data_perspective") if isinstance(dashboard, dict) else {}
         if not isinstance(data_perspective, dict):
@@ -1573,7 +1687,19 @@ def stabilize_decision_with_structure(
         has_significant_risk = _has_structural_risk_alert(result)
 
         if decision_type == "buy":
-            if near_resistance and flow_bias != "inflow":
+            if _should_relax_structural_buy_for_profile(
+                profile, mid_range=mid_range, breakout=breakout, flow_bias=flow_bias
+            ):
+                _relax_structural_buy_for_profile(
+                    result,
+                    language,
+                    profile=profile,
+                    current_price=current_price,
+                    support=support,
+                    resistance=resistance,
+                    flow_bias=flow_bias,
+                )
+            elif near_resistance and flow_bias != "inflow":
                 _downgrade_to_structural_hold(
                     result,
                     language,
@@ -1885,11 +2011,18 @@ def _bound_hold_watch_sentiment_score(
     reason: Optional[str] = None,
     final_action: str = "watch",
 ) -> None:
+    """Record the score/action calibration while preserving the LLM score.
+
+    A downgraded action keeps its original score so the report still shows how
+    the model view differs from the guardrail. Only a strong-buy score (>=80)
+    is pulled back into the watch band, so a single report never pairs
+    "强烈买入" with a hold action.
+    """
     try:
         score = int(getattr(result, "sentiment_score", 50))
     except (TypeError, ValueError):
         score = 50
-    adjusted_score = min(59, max(45, score))
+    adjusted_score = 59 if score >= 80 else score
     result.sentiment_score = adjusted_score
     _record_decision_score_calibration(
         result,
@@ -2117,6 +2250,200 @@ def _set_structural_hold_wording(
     logger.info("[decision_stability] Applied structural hold calibration: %s", reason_key)
 
 
+def _has_value_belt(value: Any) -> bool:
+    """Return True when a safety-belt field (stop-loss/invalidation) holds usable content."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value)) and float(value) > 0
+    return _is_meaningful_text(value)
+
+
+def _value_left_side_block_reason(language: str, missing_belts: List[str]) -> str:
+    labels = [
+        _VALUE_BELT_LABELS[key].get(language, _VALUE_BELT_LABELS[key]["en"])
+        for key in missing_belts
+    ]
+    if language == "zh":
+        return f"价值档左侧买入缺少{'、'.join(labels)}，先降级为观察处理。"
+    if language == "ko":
+        return f"가치 프로필 좌측 진입에 {', '.join(labels)} 항목이 없어 관찰로 하향합니다."
+    return f"Value-profile left-side entry is missing {', '.join(labels)}; downgraded to watch."
+
+
+def _value_left_side_kept_reason(language: str) -> str:
+    if language == "zh":
+        return "价值档左侧分批试仓：已附带止损价与证伪条件，按小仓位分批纪律执行。"
+    if language == "ko":
+        return "가치 프로필 좌측 분할 진입: 손절가와 무효화 조건이 있어 소액 분할 규율로 실행합니다."
+    return "Value-profile left-side staged entry: stop-loss and invalidation are present; enter in small tranches."
+
+
+def _downgrade_value_left_side_buy(
+    result: "AnalysisResult",
+    language: str,
+    *,
+    reason: str,
+    missing_belts: List[str],
+    current_price: Optional[float],
+    support: Optional[float],
+    resistance: Optional[float],
+    flow_bias: str,
+    fundamentals_present: bool,
+) -> None:
+    """Downgrade a value-profile left-side buy that misses a mandatory safety belt."""
+    result.decision_type = "hold"
+    if language == "zh":
+        advice = "持有观察"
+        confidence = "中" if fundamentals_present else "低"
+        no_position = "空仓先不左侧试仓，补齐止损、证伪条件与结构化基本面后再评估。"
+        has_position = "持仓以关键支撑为风控线，左侧加仓前先补齐安全带。"
+    elif language == "ko":
+        advice = "보유 관찰"
+        confidence = "중" if fundamentals_present else "낮음"
+        no_position = "현금 보유 시 좌측 진입을 서두르지 말고 손절가·무효화 조건·구조화 펀더멘털을 먼저 확인하세요."
+        has_position = "보유 포지션은 핵심 지지선을 리스크 관리선으로 삼고, 좌측 추가 진입 전에 안전장치를 보완하세요."
+    else:
+        advice = "Hold and watch"
+        confidence = "Medium" if fundamentals_present else "Low"
+        no_position = "Do not start a left-side entry before the stop-loss, invalidation and structured fundamentals are available."
+        has_position = "Use key support as the risk line and complete the safety belts before adding on the left side."
+
+    result.operation_advice = advice
+    result.confidence_level = confidence
+    _apply_hold_watch_dashboard(
+        result,
+        language,
+        advice=advice,
+        reason=reason,
+        current_price=current_price,
+        support=support,
+        resistance=resistance,
+        flow_bias=flow_bias or "unavailable",
+        no_position=no_position,
+        has_position=has_position,
+    )
+    dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
+    result.dashboard = dashboard
+    stability = dashboard.get("decision_stability")
+    if not isinstance(stability, dict):
+        stability = {}
+        dashboard["decision_stability"] = stability
+    stability["value_left_side"] = {
+        "downgraded": True,
+        "profile": _VALUE_STRATEGY_PROFILE,
+        "missing_belts": list(missing_belts),
+        "reason": reason,
+    }
+    result.guardrail_reason = reason
+    _sync_stability_dashboard_fields(result)
+
+
+def enforce_value_profile_guardrails(
+    result: "AnalysisResult",
+    *,
+    strategy_profile: Optional[str] = None,
+    fundamental_context: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Block value-profile left-side buys without safety belts or usable fundamentals.
+
+    The ``value`` profile trades before right-side confirmation, so a buy is
+    only kept when it carries a stop-loss and an explicit invalidation
+    condition and the structured fundamentals behind the entry exist. Other
+    profiles are left untouched (``trend`` keeps the legacy behavior and
+    ``bottom_reversal`` is a technical setup).
+    """
+    if not result or _normalize_strategy_profile(strategy_profile) != _VALUE_STRATEGY_PROFILE:
+        return
+
+    try:
+        language = normalize_report_language(getattr(result, "report_language", "zh"))
+        decision_type = infer_decision_type_from_advice(
+            getattr(result, "decision_type", ""),
+            default=getattr(result, "decision_type", "hold") or "hold",
+        )
+        advice_decision_type = infer_decision_type_from_advice(
+            getattr(result, "operation_advice", ""),
+            default="",
+        )
+        if decision_type != "buy" and advice_decision_type != "buy":
+            return
+
+        dashboard = result.dashboard if isinstance(result.dashboard, dict) else {}
+        result.dashboard = dashboard
+        battle_plan = dashboard.get("battle_plan") if isinstance(dashboard.get("battle_plan"), dict) else {}
+        sniper_points = (
+            battle_plan.get("sniper_points") if isinstance(battle_plan.get("sniper_points"), dict) else {}
+        )
+        position_strategy = (
+            battle_plan.get("position_strategy")
+            if isinstance(battle_plan.get("position_strategy"), dict)
+            else {}
+        )
+        data_perspective = (
+            dashboard.get("data_perspective") if isinstance(dashboard.get("data_perspective"), dict) else {}
+        )
+        price_position = (
+            data_perspective.get("price_position")
+            if isinstance(data_perspective.get("price_position"), dict)
+            else {}
+        )
+
+        current_price = _first_numeric_value(
+            getattr(result, "current_price", None),
+            price_position.get("current_price"),
+        )
+        support = _first_numeric_value(price_position.get("support_level"))
+        resistance = _first_numeric_value(price_position.get("resistance_level"))
+        flow_bias, _flow_reason = _capital_flow_bias_with_status(fundamental_context)
+
+        fundamentals_present = _fundamentals_structurally_available(fundamental_context)
+        missing_belts: List[str] = []
+        if not _has_value_belt(sniper_points.get("stop_loss")):
+            missing_belts.append("stop_loss")
+        if not _has_value_belt(position_strategy.get("risk_control")):
+            missing_belts.append("invalidation")
+        if not fundamentals_present:
+            missing_belts.append("structured_fundamentals")
+
+        if missing_belts:
+            reason = _value_left_side_block_reason(language, missing_belts)
+            _downgrade_value_left_side_buy(
+                result,
+                language,
+                reason=reason,
+                missing_belts=missing_belts,
+                current_price=current_price,
+                support=support,
+                resistance=resistance,
+                flow_bias=flow_bias,
+                fundamentals_present=fundamentals_present,
+            )
+            logger.info(
+                "[strategy_profile] Downgraded value left-side buy %s(%s): missing %s",
+                getattr(result, "name", ""),
+                getattr(result, "code", ""),
+                ",".join(missing_belts),
+            )
+            return
+
+        dashboard["strategy_profile"] = {
+            "profile": _VALUE_STRATEGY_PROFILE,
+            "entry_style": _VALUE_ENTRY_STYLE_LABELS.get(language, _VALUE_ENTRY_STYLE_LABELS["en"]),
+            "stop_loss": str(sniper_points.get("stop_loss")).strip(),
+            "invalidation": str(position_strategy.get("risk_control")).strip(),
+            "position_cap": str(position_strategy.get("suggested_position") or "").strip() or None,
+        }
+        result.guardrail_reason = _value_left_side_kept_reason(language)
+        logger.info(
+            "[strategy_profile] Kept value left-side buy %s(%s) with safety belts",
+            getattr(result, "name", ""),
+            getattr(result, "code", ""),
+        )
+    except Exception as exc:
+        logger.warning("[strategy_profile] value guardrail skipped: %s", exc)
+
+
 def get_stock_name_multi_source(
     stock_code: str,
     context: Optional[Dict] = None,
@@ -2263,6 +2590,8 @@ class AnalysisResult:
     market_structure_context: Optional[Dict[str, Any]] = None
     # ========== 近期已确认 K 线形态证据（确定性引擎产出，不从模型输出反填）==========
     candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
+    # ========== 策略档位护栏说明（运行时，供动作解析与告警引用）==========
+    guardrail_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""

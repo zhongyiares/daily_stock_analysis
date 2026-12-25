@@ -105,3 +105,27 @@ AGENT_SKILL_DIR=./my_skills
 系统会同时加载内置策略和自定义策略。如果名称冲突，自定义策略覆盖内置策略。
 
 环境变量名仍然是 `AGENT_SKILL_DIR`，这是内部统一命名后的配置入口；在产品语义上，它依然表示“自定义策略目录”。
+
+## 策略画像（STRATEGY_PROFILE）
+
+除了逐个选择技能，还可以通过全局环境变量 `STRATEGY_PROFILE` 一次性切换整套分析哲学：
+
+| 取值 | 含义 | 激活技能 | 评分口径 |
+|------|------|----------|----------|
+| `bottom_reversal`（默认主策略） | 底部放量反转，逆势左侧博弈 | `bottom_volume` | 需“持续下跌 + 量能异动 + 价格企稳”三条件；仓位 2-3 成、严格止损、空头排列不否决 |
+| `trend` | 趋势交易，右侧确认 | `bull_trend` | 传统硬趋势表；空头排列一票否决 |
+| `value` | 价值/左侧，允许控制下的左侧分批试仓 | `growth_quality` + `bottom_volume` | 空头排列仅扣分不否决；估值/业绩加分；左侧买入必须带止损+证伪条件，且要求结构化基本面可核验 |
+| `balanced` | 趋势与价值均衡 | `bull_trend` + `growth_quality` | 趋势与价值双条件打分，共振才给买入 |
+
+```env
+# 默认即为底部反转；如需切换其它画像再显式设置
+STRATEGY_PROFILE=bottom_reversal
+```
+
+说明：
+
+- **默认 `bottom_reversal`（底部反转/底部放量）**，即“主策略”；显式设置 `STRATEGY_PROFILE` 可切换，非法值会回落到 `bottom_reversal` 并告警。
+- 想恢复旧的趋势默认：设置 `STRATEGY_PROFILE=trend` 即可（一键回滚）。
+- 该画像只在**没有显式选择技能**（未设置 `AGENT_SKILLS` / 请求未指定技能）时生效；显式选技能始终优先。
+- 与风险画像 `decision_profile`（`conservative|balanced|aggressive`）**正交**：`STRATEGY_PROFILE` 决定“看什么”，`decision_profile` 决定“下手多重”，可任意组合（如 `value` + `conservative`）。
+- **回滚**：取消设置该变量或改回 `trend` 即可恢复默认行为。

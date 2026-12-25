@@ -39,6 +39,7 @@ from src.analyzer import (
     normalize_chip_structure_availability,
     populate_decision_action_fields,
     stabilize_decision_with_structure,
+    enforce_value_profile_guardrails,
     validate_sniper_price_sanity,
 )
 from src.notification import NotificationService, NotificationChannel
@@ -80,6 +81,7 @@ from src.services.daily_market_context import (
     format_daily_market_context_prompt_section,
 )
 from src.services.cross_asset_context_service import get_default_cross_asset_context_service
+from src.services.external_answer_service import get_external_answer_service
 from src.cross_asset_context_prompt import format_cross_asset_context_prompt_section
 from src.schemas.cross_asset_context import CrossAssetContext
 from src.services.social_sentiment_service import SocialSentimentService
@@ -1267,7 +1269,15 @@ class StockAnalysisPipeline:
                 self._attach_candlestick_patterns(result, trend_result)
                 fill_price_position_if_needed(result, trend_result, realtime_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
-                stabilize_decision_with_structure(result, trend_result, fundamental_context)
+                strategy_profile = getattr(self.config, "strategy_profile", "bottom_reversal")
+                stabilize_decision_with_structure(
+                    result, trend_result, fundamental_context, strategy_profile=strategy_profile
+                )
+                enforce_value_profile_guardrails(
+                    result,
+                    strategy_profile=strategy_profile,
+                    fundamental_context=fundamental_context,
+                )
                 adjustments = apply_phase_decision_guardrails(
                     result,
                     market_phase_summary=market_phase_summary,
@@ -1366,6 +1376,13 @@ class StockAnalysisPipeline:
                         error_message=e,
                     )
                     logger.warning(f"{log_stock_name}({code}) failed to save analysis history: {e}")
+
+                if not _is_current_stock_cancelled():
+                    self._push_external_answer(
+                        result=result,
+                        query_id=query_id,
+                        report_type=report_type.value,
+                    )
 
             return result
 
@@ -2300,7 +2317,15 @@ class StockAnalysisPipeline:
                     result.change_pct = realtime_data.get("change_pct")
                 action_before_guardrail = getattr(result, "action", None)
                 advice_before_guardrail = getattr(result, "operation_advice", None)
-                stabilize_decision_with_structure(result, trend_result, fundamental_context)
+                strategy_profile = getattr(self.config, "strategy_profile", "bottom_reversal")
+                stabilize_decision_with_structure(
+                    result, trend_result, fundamental_context, strategy_profile=strategy_profile
+                )
+                enforce_value_profile_guardrails(
+                    result,
+                    strategy_profile=strategy_profile,
+                    fundamental_context=fundamental_context,
+                )
                 self._refresh_decision_action_for_final_result(
                     result,
                     report_type=report_type.value,
@@ -2575,6 +2600,13 @@ class StockAnalysisPipeline:
                         error_message=e,
                     )
                     logger.warning(f"[{code}] Failed to save Agent analysis history: {e}")
+
+                if not _is_current_stock_cancelled():
+                    self._push_external_answer(
+                        result=result,
+                        query_id=query_id,
+                        report_type=report_type.value,
+                    )
 
             return result
 
@@ -3782,6 +3814,29 @@ class StockAnalysisPipeline:
                 "Skill opinion sample persistence skipped after history save: "
                 "stock_code=%s error_type=%s",
                 stock_code,
+                type(exc).__name__,
+            )
+
+    def _push_external_answer(
+        self,
+        *,
+        result: AnalysisResult,
+        query_id: str,
+        report_type: str,
+    ) -> None:
+        """Best-effort mirror of a successful stock analysis to external MySQL."""
+        try:
+            service = get_external_answer_service(getattr(self, "config", None))
+            service.sync_result(
+                result,
+                query_id=query_id,
+                report_type=report_type,
+            )
+        except Exception as exc:
+            logger.warning(
+                "External answer sync skipped after history save: query_id=%s stock_code=%s error_type=%s",
+                query_id,
+                getattr(result, "code", None),
                 type(exc).__name__,
             )
 

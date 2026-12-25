@@ -1521,6 +1521,7 @@ class Config:
     agent_memory_enabled: bool = False  # Enable memory & calibration system
     agent_skill_autoweight: bool = True  # Weight skills by attributable Outcome performance
     agent_skill_routing: str = "auto"  # Skill routing: 'auto' (regime-based) or 'manual'
+    strategy_profile: str = "bottom_reversal"  # Strategy style: 'bottom_reversal'(default) | 'trend' | 'value' | 'balanced' (orthogonal to decision_profile risk axis)
     agent_context_compression_enabled: bool = False  # Compress visible chat history before Agent calls
     agent_context_compression_profile: str = AGENT_CONTEXT_COMPRESSION_DEFAULT_PROFILE
     agent_context_compression_trigger_tokens: int = 12000
@@ -1667,6 +1668,12 @@ class Config:
 
     # 是否保存分析上下文快照（用于历史回溯）
     save_context_snapshot: bool = True
+
+    # 外部答案同步（可选，默认关闭）：把成功个股分析结果镜像写入外部 MySQL 表 pxv_stock_ai_daily_ans
+    external_ans_mysql_enabled: bool = False
+    external_ans_mysql_url: str = ""
+    external_ans_mysql_user_id: int = 1485963084839317505
+    external_ans_mysql_timeout_seconds: int = 5
 
     # === 回测配置 ===
     backtest_enabled: bool = True
@@ -1832,6 +1839,7 @@ class Config:
     _VALID_AGENT_ARCH = {"single", "multi"}
     _VALID_ORCHESTRATOR_MODES = {"quick", "standard", "full", "specialist"}
     _VALID_SKILL_ROUTING = {"auto", "manual"}
+    _VALID_STRATEGY_PROFILES = {"bottom_reversal", "trend", "value", "balanced"}
     _WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS = frozenset(
         {
             "STOCK_LIST",
@@ -1879,6 +1887,12 @@ class Config:
                 self.agent_skill_routing, self._VALID_SKILL_ROUTING,
             )
             object.__setattr__(self, "agent_skill_routing", "auto")
+        if self.strategy_profile not in self._VALID_STRATEGY_PROFILES:
+            _log.warning(
+                "Invalid STRATEGY_PROFILE=%r, falling back to 'bottom_reversal'. Valid: %s",
+                self.strategy_profile, self._VALID_STRATEGY_PROFILES,
+            )
+            object.__setattr__(self, "strategy_profile", "bottom_reversal")
         normalized_profile = normalize_agent_context_compression_profile(
             self.agent_context_compression_profile
         )
@@ -2468,6 +2482,7 @@ class Config:
                 minimum=1,
             ),
             agent_skills=[s.strip() for s in os.getenv('AGENT_SKILLS', '').split(',') if s.strip()],
+            strategy_profile=(os.getenv('STRATEGY_PROFILE') or 'bottom_reversal').strip().lower(),
             agent_skill_dir=os.getenv('AGENT_SKILL_DIR') or os.getenv('AGENT_STRATEGY_DIR'),
             agent_nl_routing=os.getenv('AGENT_NL_ROUTING', 'false').lower() == 'true',
             agent_arch=os.getenv('AGENT_ARCH', 'single').lower(),
@@ -2693,6 +2708,24 @@ class Config:
                 minimum=0.0,
             ),
             save_context_snapshot=os.getenv('SAVE_CONTEXT_SNAPSHOT', 'true').lower() == 'true',
+            external_ans_mysql_enabled=parse_env_bool(
+                os.getenv('EXTERNAL_ANS_MYSQL_ENABLED'),
+                default=False,
+            ),
+            external_ans_mysql_url=(os.getenv('EXTERNAL_ANS_MYSQL_URL') or '').strip(),
+            external_ans_mysql_user_id=parse_env_int(
+                os.getenv('EXTERNAL_ANS_MYSQL_USER_ID'),
+                1485963084839317505,
+                field_name='EXTERNAL_ANS_MYSQL_USER_ID',
+                minimum=1,
+            ),
+            external_ans_mysql_timeout_seconds=parse_env_int(
+                os.getenv('EXTERNAL_ANS_MYSQL_TIMEOUT_SECONDS'),
+                5,
+                field_name='EXTERNAL_ANS_MYSQL_TIMEOUT_SECONDS',
+                minimum=1,
+                maximum=120,
+            ),
             backtest_enabled=os.getenv('BACKTEST_ENABLED', 'true').lower() == 'true',
             backtest_eval_window_days=parse_env_int(os.getenv('BACKTEST_EVAL_WINDOW_DAYS'), 10, field_name='BACKTEST_EVAL_WINDOW_DAYS', minimum=1),
             backtest_min_age_days=parse_env_int(os.getenv('BACKTEST_MIN_AGE_DAYS'), 14, field_name='BACKTEST_MIN_AGE_DAYS', minimum=1),

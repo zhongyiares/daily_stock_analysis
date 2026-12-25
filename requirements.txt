@@ -58,6 +58,8 @@ dingtalk-stream >= 0.24.3    # DingTalk Stream SDK
 wecom-aibot-python-sdk >= 1.0.2    # WeCom AI Bot (smart robot) WebSocket long-connection SDK; optional at runtime (degrades gracefully when missing)
 # Database
 # SQLite is built into Python and does not need an extra package
+pymysql>=1.1.0              # MySQL driver for optional external answer sync (EXTERNAL_ANS_MYSQL_*)
+cryptography>=42.0.0        # MySQL 8 caching_sha2_password auth plugin support for pymysql
 
 # Discord bot
 discord.py>=2.0.0              # Discord bot development library

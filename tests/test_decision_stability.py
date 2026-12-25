@@ -104,7 +104,8 @@ def test_downgrades_buy_near_resistance_without_fund_confirmation() -> None:
     )
 
     assert result.decision_type == "hold"
-    assert result.sentiment_score <= 59
+    # 结构护栏保留原始 LLM 评分（不再硬压到中性区间），仅降级动作。
+    assert result.sentiment_score == 65
     assert result.operation_advice == "震荡观望"
     assert result.dashboard["decision_stability"]["applied"] is True
     assert "不宜仅因短线反弹追买" in result.risk_warning
@@ -126,7 +127,7 @@ def test_downgrades_buy_mid_range_with_neutral_fund_flow() -> None:
     )
 
     assert result.decision_type == "hold"
-    assert result.sentiment_score <= 59
+    assert result.sentiment_score == 66
     assert result.operation_advice == "震荡观望"
     assert "资金流不明确" in result.risk_warning
 
@@ -160,7 +161,7 @@ def test_downgrades_buy_when_capital_flow_is_unavailable() -> None:
     assert buy_result.decision_type == "hold"
     assert buy_result.operation_advice == "持有观察"
     assert buy_result.confidence_level == "低"
-    assert buy_result.sentiment_score <= 59
+    assert buy_result.sentiment_score == 66
     assert buy_result.dashboard["decision_stability"]["applied"] is True
     assert buy_result.dashboard["decision_stability"]["capital_flow_status"] == "市场或当前源暂不支持资金流"
     assert "买入结论缺少资金面确认" in buy_result.dashboard["decision_stability"]["reason"]
@@ -293,7 +294,7 @@ def test_downgrades_buy_advice_when_decision_type_is_hold_and_capital_flow_unava
 
     assert result.decision_type == "hold"
     assert result.operation_advice == "持有观察"
-    assert result.sentiment_score <= 59
+    assert result.sentiment_score == 68
     assert result.dashboard["decision_stability"]["applied"] is True
     assert "买入结论缺少资金面确认" in result.dashboard["decision_stability"]["reason"]
 
@@ -396,7 +397,7 @@ def test_downgrades_sell_near_support_without_sustained_outflow() -> None:
     )
 
     assert result.decision_type == "hold"
-    assert result.sentiment_score >= 45
+    assert result.sentiment_score == 30
     assert result.operation_advice == "洗盘观察"
     assert "不宜仅因单日下跌直接卖出" in result.risk_warning
 
